@@ -499,6 +499,16 @@
   .cursive-mode .att { font-family: var(--font-cursive); font-weight: 400; }
   .athead { font-size: 1rem; margin: 6px 0 8px; color: var(--ink-soft); text-transform: uppercase; letter-spacing: .06em; }
 
+  /* ---------- Aide « pas de son » ---------- */
+  .soundhint {
+    position: fixed; z-index: 30; left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px));
+    top: calc(env(safe-area-inset-top, 0px) + 70px); max-width: 560px; margin: 0 auto;
+    background: #fff6dc; border: 2px solid var(--sun); border-radius: 18px; padding: 12px 14px; box-shadow: 0 10px 30px rgba(29,34,66,.2);
+    display: flex; flex-direction: column; gap: 8px; font-size: 1rem; line-height: 1.4;
+  }
+  .soundhint p { margin: 0; }
+  .soundhint .row { justify-content: flex-start; }
+
   /* ---------- Fenêtre / confettis ---------- */
   .modal { position: fixed; inset: 0; background: rgba(29,34,66,.45); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
   .modal .card { max-width: 420px; width: 100%; text-align: center; font-size: 1.2rem; display: flex; flex-direction: column; gap: 14px; }
@@ -679,6 +689,7 @@
     <h2 class="who-title">Qui joue aujourd'hui ?</h2>
     <div class="profiles" id="profileGrid"></div>
     <p class="muted center cloudline" style="margin:0;font-weight:700"></p>
+    <p class="muted center" id="iosTip" hidden style="margin:0">🔈 Pas de son ? Désactive le mode silencieux de l'iPhone ou de l'iPad et monte le volume.</p>
   </section>
   <section class="screen" id="s-newprofile">
     <div class="card newprof">
@@ -791,6 +802,7 @@
       <label for="pRate">Vitesse de lecture : <span id="pRateVal"></span></label>
       <input type="range" id="pRate" min="0.5" max="1.2" step="0.05" style="width:100%;max-width:380px">
       <div class="row"><button class="btn alt" id="pTest">▶️ Tester la voix</button></div>
+      <p class="muted" id="pSoundTip" style="margin:10px 0 0"></p>
     </div>
 
     <div class="card">
@@ -800,6 +812,12 @@
     </div>
   </section>
 </main>
+
+<div class="soundhint" id="soundHint" hidden role="status">
+  <p><b>🔇 Tu n'entends pas la voix ?</b></p>
+  <p id="soundHintText"></p>
+  <div class="row"><button class="btn" id="soundHintTest">🔊 Tester le son</button><button class="btn alt" id="soundHintOk">J'ai compris</button></div>
+</div>
 
 <nav class="tabbar" aria-label="Navigation">
   <div class="in">
@@ -1172,6 +1190,10 @@ const entries = () => parseList(currentList().text);
    ===================================================================== */
 let voices = [];
 const hasTTS = 'speechSynthesis' in window;
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && 'ontouchend' in document);
+const SOUND_TIP = isIOS
+  ? 'Sur iPhone et iPad, le mode silencieux coupe la voix : désactive-le (bouton sur le côté de l\'appareil, ou Centre de contrôle), puis monte le volume avec les boutons du côté pendant que le jeu parle. Vérifie aussi qu\'aucun écouteur Bluetooth n\'est connecté.'
+  : 'Vérifie que le son de l\'appareil n\'est pas coupé et monte le volume pendant que le jeu parle. Vérifie aussi qu\'aucun écouteur Bluetooth n\'est connecté.';
 function loadVoices() { if (hasTTS) { voices = speechSynthesis.getVoices(); fillVoices(); } }
 // Voix « fantaisie » des iPhone/iPad/Mac (robotiques ou déformées) : jamais choisies d'office.
 const ODD_VOICES = /\b(eddy|flo|grandma|grandpa|grand-m[eè]re|grand-p[eè]re|reed|rocko|sandy|shelley|albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|junior|ralph|fred|kathy)\b/i;
@@ -1197,7 +1219,23 @@ function frVoice() {
 // les anciennes caduques, et leurs suites ne sont jamais dites. Sans cela, sur iPhone,
 // interrompre une phrase déclenchait sa « fin » et la suite prévue (ex. « Le mot était : »
 // avec l'ancien mot) arrivait par-dessus le mot suivant.
-let sayTok = 0, liveUtterance = null;
+let sayTok = 0, liveUtterance = null, speechStarted = false, ttsPrimed = false, hintShown = false;
+// Aide quand la voix ne sort pas (bandeau en haut de l'écran, une fois par visite)
+function speechTrouble(reason) {
+  if (hintShown || !state.sound) return;
+  hintShown = true;
+  $('#soundHintText').textContent = reason === 'not-allowed'
+    ? 'Touche l\'écran une fois pour réveiller la voix, puis appuie sur « Tester le son ». ' + SOUND_TIP
+    : SOUND_TIP;
+  $('#soundHint').hidden = false;
+}
+// Premier toucher : on « réveille » la voix et le son (obligatoire sur iPhone/iPad)
+function unlockAudio() {
+  audioCtx();
+  if (!hasTTS || ttsPrimed) return;
+  ttsPrimed = true;
+  try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; u.lang = 'fr-FR'; speechSynthesis.speak(u); } catch (e) {}
+}
 function hush() {
   sayTok++;
   if (hasTTS) { try { speechSynthesis.cancel(); } catch (e) {} }
@@ -1208,14 +1246,21 @@ function say(text, slow, onend) {
   if (!hasTTS || !state.sound) { if (onend) setTimeout(fire, 50); return tok; }
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'fr-FR';
-  const v = frVoice(); if (v) u.voice = v;
+  // Sur iPhone/iPad, imposer une voix de la liste peut rester muet (voix listée mais pas installée) :
+  // on laisse l'appareil choisir sa voix française, sauf si un parent en a choisi une.
+  const v = (state.voice || !isIOS) ? frVoice() : null;
+  if (v) { const fresh = (speechSynthesis.getVoices() || []).find(x => x.name === v.name); if (fresh) u.voice = fresh; }
   u.rate = (state.rate || 0.85) * (slow ? 0.6 : 1);
   u.onend = fire;
+  u.onstart = () => { speechStarted = true; };
+  u.onerror = ev => { if (ev && !/interrupted|canceled/.test(ev.error || '')) speechTrouble(ev.error); };
   liveUtterance = u;   // garder une référence : sinon Chrome peut « perdre » la fin de la phrase
+  // si la voix ne démarre jamais, on affiche une aide (une seule fois par visite)
+  if (!speechStarted) setTimeout(() => { if (!speechStarted && tok === sayTok) speechTrouble('silent'); }, 3500);
   try {
     const busy = speechSynthesis.speaking || speechSynthesis.pending;
-    speechSynthesis.cancel();
-    speechSynthesis.resume();   // Android : la voix peut rester en pause après une mise en veille
+    if (busy) speechSynthesis.cancel();
+    if (speechSynthesis.paused) speechSynthesis.resume();   // Android : la voix peut rester en pause après une mise en veille
     // juste après une annulation, certains navigateurs ignorent la phrase suivante : petite pause
     if (busy) setTimeout(() => { if (tok === sayTok) speechSynthesis.speak(u); }, 60);
     else speechSynthesis.speak(u);
@@ -1266,7 +1311,7 @@ function audioCtx() {
   } catch (e) {}
   return actx;
 }
-['pointerdown', 'keydown'].forEach(t => document.addEventListener(t, audioCtx, { capture: true, passive: true }));
+['pointerdown', 'touchend', 'click', 'keydown'].forEach(t => document.addEventListener(t, unlockAudio, { capture: true, passive: true }));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && actx) audioCtx(); });
 function beep(ok) {
   if (!state.sound) return;
@@ -2653,6 +2698,10 @@ function fillVoices() {
 }
 $('#pVoice').onchange = ev => { state.voice = ev.target.value; save(); };
 $('#pRate').oninput = ev => { state.rate = +ev.target.value; $('#pRateVal').textContent = Math.round(state.rate * 100) + ' %'; save(); };
+$('#soundHintOk').onclick = () => { $('#soundHint').hidden = true; };
+$('#soundHintTest').onclick = () => say('Bonjour ! Si tu m\'entends, le son marche.');
+$('#iosTip').hidden = !isIOS;
+$('#pSoundTip').textContent = (isIOS ? '📱 iPhone / iPad : ' : '') + SOUND_TIP;
 $('#pTest').onclick = () => say('Bonjour ! Je vais t\'aider à apprendre tes mots. La forêt, le chat, la pomme.');
 
 /* =====================================================================

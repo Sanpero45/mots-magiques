@@ -1172,19 +1172,54 @@ const entries = () => parseList(currentList().text);
 let voices = [];
 const hasTTS = 'speechSynthesis' in window;
 function loadVoices() { if (hasTTS) { voices = speechSynthesis.getVoices(); fillVoices(); } }
+// Voix « fantaisie » des iPhone/iPad/Mac (robotiques ou déformées) : jamais choisies d'office.
+const ODD_VOICES = /\b(eddy|flo|grandma|grandpa|grand-m[eè]re|grand-p[eè]re|reed|rocko|sandy|shelley|albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|junior|ralph|fred|kathy)\b/i;
+// Voix naturelles connues (Apple, Google, Microsoft, Android) : préférées.
+const GOOD_VOICES = /(thomas|am[ée]lie|audrey|aur[ée]lie|marie|virginie|google fran|denise|henri|julie|paul|hortense|eloise|vivienne|remy|r[ée]my|claude|daniel)/i;
+function voiceScore(v) {
+  let sc = 0;
+  if (/^fr[-_]FR/i.test(v.lang)) sc += 40; else if (/^fr/i.test(v.lang)) sc += 10;
+  if (ODD_VOICES.test(v.name)) sc -= 100;
+  if (GOOD_VOICES.test(v.name)) sc += 20;
+  if (/premium|enhanced|am[ée]lior|neural|natural|online/i.test(v.name)) sc += 15;
+  if (v.default) sc += 3;
+  return sc;
+}
+function rankedVoices() {
+  return voices.filter(v => /^fr/i.test(v.lang)).sort((a, b) => voiceScore(b) - voiceScore(a));
+}
 function frVoice() {
   if (state.voice) { const v = voices.find(v => v.name === state.voice); if (v) return v; }
-  return voices.find(v => /^fr[-_]FR/i.test(v.lang)) || voices.find(v => /^fr/i.test(v.lang)) || null;
+  return rankedVoices()[0] || null;
+}
+// Chaque phrase reçoit un numéro : une phrase plus récente (ou un changement d'écran) rend
+// les anciennes caduques, et leurs suites ne sont jamais dites. Sans cela, sur iPhone,
+// interrompre une phrase déclenchait sa « fin » et la suite prévue (ex. « Le mot était : »
+// avec l'ancien mot) arrivait par-dessus le mot suivant.
+let sayTok = 0, liveUtterance = null;
+function hush() {
+  sayTok++;
+  if (hasTTS) { try { speechSynthesis.cancel(); } catch (e) {} }
 }
 function say(text, slow, onend) {
-  if (!hasTTS || !state.sound) { if (onend) setTimeout(onend, 50); return; }
-  speechSynthesis.cancel();
+  const tok = ++sayTok;
+  const fire = () => { if (tok === sayTok && onend) onend(); };
+  if (!hasTTS || !state.sound) { if (onend) setTimeout(fire, 50); return tok; }
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'fr-FR';
   const v = frVoice(); if (v) u.voice = v;
   u.rate = (state.rate || 0.85) * (slow ? 0.6 : 1);
-  if (onend) u.onend = onend;
-  speechSynthesis.speak(u);
+  u.onend = fire;
+  liveUtterance = u;   // garder une référence : sinon Chrome peut « perdre » la fin de la phrase
+  try {
+    const busy = speechSynthesis.speaking || speechSynthesis.pending;
+    speechSynthesis.cancel();
+    speechSynthesis.resume();   // Android : la voix peut rester en pause après une mise en veille
+    // juste après une annulation, certains navigateurs ignorent la phrase suivante : petite pause
+    if (busy) setTimeout(() => { if (tok === sayTok) speechSynthesis.speak(u); }, 60);
+    else speechSynthesis.speak(u);
+  } catch (e) {}
+  return tok;
 }
 // Dit plusieurs phrases l'une après l'autre, avec une vraie pause entre elles
 // (sinon « Magnifique ! » et le mot s'enchaînent trop vite : « magnifique ananas »).
@@ -1195,9 +1230,10 @@ function sayParts(parts, gap) {
     if (i >= list.length) return;
     const [text, slow] = Array.isArray(list[i]) ? list[i] : [list[i], false];
     i++;
-    let done = false;
-    const go = () => { if (done) return; done = true; if (i < list.length) later(next, gap || 600); };
-    say(text, slow, go);
+    let done = false, tok = 0;
+    // la suite n'est dite que si personne n'a parlé entre-temps
+    const go = () => { if (done || tok !== sayTok) return; done = true; if (i < list.length) later(next, gap || 600); };
+    tok = say(text, slow, go);
     // filet de sécurité : certains appareils ne signalent pas la fin de la phrase
     later(go, 900 + text.length * 110 * (slow ? 1.6 : 1));
   };
@@ -1220,10 +1256,21 @@ function spell(e) {
 }
 
 let actx = null;
+// Les navigateurs n'autorisent le son qu'après un geste de l'utilisateur : on prépare
+// le lecteur au premier toucher, sinon un « bravo » joué après un délai restait muet.
+function audioCtx() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state !== 'running') actx.resume().catch(() => {});
+  } catch (e) {}
+  return actx;
+}
+['pointerdown', 'keydown'].forEach(t => document.addEventListener(t, audioCtx, { capture: true, passive: true }));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && actx) audioCtx(); });
 function beep(ok) {
   if (!state.sound) return;
   try {
-    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (!audioCtx()) return;
     const notes = ok ? [523, 659, 784] : [233, 196];
     notes.forEach((f, k) => {
       const o = actx.createOscillator(), g = actx.createGain();
@@ -1404,8 +1451,8 @@ function renderHome() {
 }
 $('#listSelect').onchange = ev => { prof.current = ev.target.value; save(); renderHome(); };
 $('#homeTitle').onclick = goHome;
-function goHome() { if (hasTTS) speechSynthesis.cancel(); clearTimers(); game = null; typing = null; renderHome(); show('s-home'); }
-$('#soundPill').onclick = () => { state.sound = !state.sound; save(); updateHeader(); if (!state.sound && hasTTS) speechSynthesis.cancel(); };
+function goHome() { hush(); clearTimers(); game = null; typing = null; renderHome(); show('s-home'); }
+$('#soundPill').onclick = () => { state.sound = !state.sound; save(); updateHeader(); if (!state.sound) hush(); };
 $('#starsPill').onclick = () => openHero();
 document.querySelectorAll('.game-btn').forEach(b => b.onclick = () => b.dataset.game === 'atelier' ? openAtelier() : startGame(b.dataset.game));
 
@@ -1474,7 +1521,7 @@ const LETTER_SOUND = { a: 'a', e: 'euh', i: 'i', o: 'o', u: 'u', y: 'i', 'é': '
 const groupSound = g => { const m = GRAPHEMES.find(x => x[0] === g); return m ? m : [g, g, g]; };
 let atParts = [], atFound = new Set();
 function openAtelier() {
-  if (hasTTS) speechSynthesis.cancel();
+  hush();
   clearTimers(); game = null; typing = null;
   atParts = [];
   const tile = (t, cls, sub) => `<button class="att ${cls}" data-t="${esc(t)}">${esc(t)}${sub ? `<small>[${esc(sub)}]</small>` : ''}</button>`;
@@ -1555,6 +1602,7 @@ function renderRevCard() {
 
 function nextWord(i) {
   clearTimers();
+  hush();
   if (i >= game.words.length) return endGame();
   game.i = i;
   game.e = game.words[i];
@@ -2018,9 +2066,12 @@ function renderTrace() {
   const font = prof.script === 'script' ? getComputedStyle(document.body).fontFamily : '"EcritureAttachee", cursive';
   const weight = prof.script === 'script' ? '800' : '400';
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const W = guide.clientWidth, H = guide.clientHeight;
-  [guide, ink].forEach(c => { c.width = W * dpr; c.height = H * dpr; c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0); });
-  let phase = 1, strokes = [], cur = null, size = 80, base = H * 0.66;
+  let W = 0, H = 0, phase = 1, strokes = [], cur = null, size = 80, base = 0;
+  function sizeCanvases() {
+    W = guide.clientWidth; H = guide.clientHeight; base = H * 0.66;
+    [guide, ink].forEach(c => { c.width = W * dpr; c.height = H * dpr; c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0); });
+  }
+  sizeCanvases();
   const text = e.word;
   // taille du modèle : le plus grand possible dans la largeur du cadre
   const measure = document.createElement('canvas').getContext('2d');
@@ -2124,6 +2175,13 @@ function renderTrace() {
   // la police attachée est intégrée : on attend qu'elle soit prête avant de dessiner le modèle
   (document.fonts && document.fonts.load ? document.fonts.load(`${weight} 40px ${font}`).catch(() => {}) : Promise.resolve())
     .then(() => { fitSize(); drawGuide(); });
+  // téléphone tourné ou fenêtre redimensionnée : on redessine le cadre (sinon le tracé se décale)
+  const onResize = () => {
+    if (!document.body.contains(guide)) { window.removeEventListener('resize', onResize); return; }
+    if (guide.clientWidth === W && guide.clientHeight === H) return;
+    sizeCanvases(); strokes = []; fitSize(); drawGuide(); redrawInk();
+  };
+  window.addEventListener('resize', onResize);
   say(e.word);
 }
 
@@ -2273,7 +2331,7 @@ function renderPhoto() {
   requestAnimationFrame(() => requestAnimationFrame(() => { bar.style.transition = `width ${LOOK}ms linear`; bar.style.width = '0%'; }));
   const go = () => {
     clearTimers();
-    if (hasTTS) speechSynthesis.cancel();
+    hush();
     area.innerHTML = `
       <p class="instr">À toi ! Écris le mot que tu as photographié.</p>
       <div class="row" id="tTools">
@@ -2304,7 +2362,7 @@ function openGate() {
   gateAnswer = a * b;
   $('#gateQ').textContent = `${a} × ${b} = ?`;
   $('#gateA').value = '';
-  if (hasTTS) speechSynthesis.cancel();
+  hush();
   clearTimers(); typing = null;
   show('s-gate');
   setTimeout(() => $('#gateA').focus(), 100);
@@ -2581,11 +2639,12 @@ $('#pDel').onclick = () => {
 };
 function fillVoices() {
   const sel = $('#pVoice'); if (!sel) return;
-  const fr = voices.filter(v => /^fr/i.test(v.lang));
+  const fr = rankedVoices();
   const list = fr.length ? fr : voices;
   const cur = frVoice();
+  const best = fr[0];
   sel.innerHTML = list.length
-    ? list.map(v => `<option value="${esc(v.name)}" ${cur && cur.name === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')
+    ? list.map(v => `<option value="${esc(v.name)}" ${cur && cur.name === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})${v === best ? ' ★ recommandée' : ODD_VOICES.test(v.name) ? ' — voix fantaisie' : ''}</option>`).join('')
     : '<option value="">Voix par défaut</option>';
   $('#pVoiceWarn').textContent = !hasTTS
     ? '⚠️ Ce navigateur ne sait pas lire à voix haute. Essayez Chrome, Edge ou Safari.'
@@ -2901,7 +2960,7 @@ function chestSVG(x, y, open) {
 /* --- écran Mon héros --- */
 let heroCat = 'species', tryOn = null;
 function openHero() {
-  if (hasTTS) speechSynthesis.cancel();
+  hush();
   clearTimers(); typing = null; game = null; tryOn = null;
   renderHero(); show('s-hero');
 }
@@ -3036,7 +3095,7 @@ const STARTERS = [
 ];
 const MAX_PROFILES = 4;
 function openProfiles() {
-  if (hasTTS) speechSynthesis.cancel();
+  hush();
   clearTimers(); typing = null; game = null;
   if (!state.profiles.length) return openNewProfile();
   $('#profileGrid').innerHTML = state.profiles.map((k, i) => `<button class="pcard" data-p="${i}">
